@@ -1,0 +1,190 @@
+name: $(Build.Repository.Name) $(Date:yyyyMMdd)$(rev:.r)
+resources:
+  repositories:
+  - repository: PipelineTemplates
+    type: git
+    name: CloudOps/PipelineTemplates
+    ref: refs/tags/2.0.5
+  - repository: Helpers
+    type: git
+    name: CloudOps/Helpers
+    ref: refs/tags/0.5.2
+
+trigger:
+
+  batch: true
+  branches:
+    include:
+    - develop
+    - main
+
+parameters:
+- name: environments
+  type: object
+  default:
+  - name: Production
+    short:
+    branch:
+    simple:
+
+- name: manual_deployment
+  displayName: Deploy or Destroy Terraform on Manual Run
+  type: boolean
+  default: false
+
+- name: destroy
+  displayName: Destroy Environment(s)
+  type: boolean
+  default: false
+
+- name: app_name
+  displayName: App Name
+  default: shrdf tp
+
+- name: service_name
+  displayName: Service
+  default: Shared FTP Service
+
+- name: business_unit
+  displayName: Business Unit
+  default: Platform
+
+pool:
+  name: ss-build-dev-01
+
+variables:
+- name: repo
+  value: ${{ variables['System.TeamProject'] }}/${{ variables['Build.Repository.Name'] }}
+
+- name: iac_deployment_container
+  value: iac:1.6-ubuntu22.04
+
+stages:
+
+- ${{ if eq(parameters['destroy'], false) }}:
+  - stage: validate
+    displayName: Validation
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    jobs:
+    - ${{ each environment in parameters.environments }}:
+      - job: validate_${{ environment.short }}
+        displayName: Validate ${{ environment.name }}
+        workspace:
+          clean: all
+        container:
+          image: acrsdsprd01.azurecr.io/${{ variables.iac_deployment_container }}
+          endpoint: acrsdsprd01
+        pool:
+          name: ss-build-${{ environment.short }}-01
+        variables:
+        - name: service_connection
+          value: "ado-${{ parameters.app_name }}-${{ environment.short }}-01"
+        - group: "var-${{ parameters.app_name }}-con-${{ environment.short }}-01"
+        - group: "var-${{ parameters.business_unit }}-aad-${{ environment.simple }}-01"
+        - group: "var-${{ parameters.business_unit }}-uac-${{ environment.simple }}-01"
+        - name: state_str_name
+          value: "sa${{parameters.app_name}}tf${{ environment.short }}01"
+        - name: state_str_container_name
+          value: "tfstates"
+        - name: state_file
+          value: "${{parameters.app_name}}-${{ environment.short }}.tfstate"
+
+        steps:
+        - checkout: self
+        - checkout: PipelineTemplates
+        - checkout: Helpers
+        - template: linux/tf.tests.yml@PipelineTemplates
+          parameters:
+            working_dir: $(Build.SourcesDirectory)/$(Build.Repository.Name) #add /example if using a module repo
+            service_connection: ${{ variables.service_connection }}
+            env: ${{ environment.short }}
+            state_str_name: ${{ variables.state_str_name }}
+            state_str_container_name: ${{ variables.state_str_container_name }}
+            state_file: ${{ variables.state_file }}
+            container_job: true
+            env_vars:
+              ARM_ACCESS_KEY: $(arm_access_key)
+              TF_VAR_Repo: ${{ variables.repo }}
+              TF_VAR_Aad_Client_Id: $(aad_client_id)
+              TF_VAR_Aad_Client_Secret: $(aad_client_secret)
+              TF_VAR_Uac_Client_Id: $(uac_client_id)
+              TF_VAR_Uac_Client_Secret: $(uac_client_secret)
+
+  - stage: deploy
+    displayName: Deployment
+    condition: notin(variables['Build.Reason'], 'PullRequest')
+    jobs:
+    - ${{ each environment in parameters.environments }}:
+      - deployment: deploy_${{ environment.short }}
+        displayName: Deploy ${{ environment.name }}
+        container:
+          image: acrsdsprd01.azurecr.io/${{ variables.iac_deployment_container }}
+          endpoint: acrsdsprd01
+        pool:
+          name: ss-build-${{ environment.short }}-01
+        variables:
+        - name: service_connection
+          value: "ado-${{ parameters.app_name }}-${{ environment.short }}-01"
+        - group: "var-${{ parameters.app_name }}-con-${{ environment.short }}-01"
+        - group: "var-${{ parameters.business_unit }}-aad-${{ environment.simple }}-01"
+        - group: "var-${{ parameters.business_unit }}-uac-${{ environment.simple }}-01"
+        - name: state_str_name
+          value: "sa${{parameters.app_name}}tf${{ environment.short }}01"
+        - name: state_str_container_name
+          value: "tfstates"
+        - name: state_file
+          value: "${{parameters.app_name}}-${{ environment.short }}.tfstate"
+
+        condition: eq(variables['Build.SourceBranch'], 'refs/heads/${{ environment.branch }}')
+        environment: ${{ parameters.service_name }}-${{ environment.name }}
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+              - checkout: self
+              - checkout: PipelineTemplates
+              - template: linux/tf.apply.yml@PipelineTemplates
+                parameters:
+                  working_dir: $(Build.SourcesDirectory)/$(Build.Repository.Name) #add /example if using a module repo
+                  service_connection: ${{ variables.service_connection }}
+                  manual_deployment: ${{ parameters.manual_deployment }}
+                  env: ${{ environment.short }}
+                  state_str_name: ${{ variables.state_str_name }}
+                  state_str_container_name: ${{ variables.state_str_container_name }}
+                  state_file: ${{ variables.state_file }}
+                  container_job: true
+                  env_vars:
+                    ARM_ACCESS_KEY: $(arm_access_key)
+                    TF_VAR_Repo: ${{ variables.repo }}
+                    TF_VAR_Aad_Client_Id: $(aad_client_id)
+                    TF_VAR_Aad_Client_Secret: $(aad_client_secret)
+                    TF_VAR_Uac_Client_Id: $(uac_client_id)
+                    TF_VAR_Uac_Client_Secret: $(uac_client_secret)
+
+- ${{ if eq(parameters['destroy'], true) }}:
+  - ${{ each environment in parameters.environments }}:
+    - template: linux/tf.destroy.yml@PipelineTemplates
+      parameters:
+        working_dir: $(Build.SourcesDirectory)/$(Build.Repository.Name) #add /example if using a module repo
+        manual_deployment: ${{ parameters.manual_deployment }}
+        service_connection: "ado-${{ parameters.app_name }}-${{ environment.short }}-01"
+        variable_groups:
+          - "var-${{ parameters.app_name }}-con-${{ environment.short }}-01"
+          - "var-${{ parameters.business_unit }}-aad-${{ environment.simple }}-01"
+          - "var-${{ parameters.business_unit }}-uac-${{ environment.simple }}-01"
+        env: ${{ environment.short }}
+        env_simple: ${{ environment.simple }}
+        service_name: ${{ parameters.service_name }}
+        app_name: ${{ parameters.app_name }}
+        state_str_name: "sa${{ parameters.app_name }}tf${{ environment.short }}01"
+        state_str_container_name: "tfstates"
+        state_file: "${{ parameters.app_name }}-${{ environment.short }}.tfstate"
+        container_image: acrsdsprd01.azurecr.io/${{ variables.iac_deployment_container }}
+        env_vars:
+          ARM_ACCESS_KEY: $(arm_access_key)
+          TF_VAR_Repo: ${{ variables.repo }}
+          TF_VAR_Aad_Client_Id: $(aad_client_id)
+          TF_VAR_Aad_Client_Secret: $(aad_client_secret)
+          TF_VAR_Uac_Client_Id: $(uac_client_id)
+          TF_VAR_Uac_Client_Secret: $(uac_client_secret)
